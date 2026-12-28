@@ -655,6 +655,95 @@ pub fn on_ui_in_project(
     on_ui_gated(Some(epoch), body);
 }
 
+/// Runs `body` on the event-loop thread and publishes only the shared
+/// loading overlay so background progress updates stay cheap.
+pub fn on_ui_busy(body: impl FnOnce(&mut Studio, &App) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        Shell::with(|shell, app| {
+            {
+                let mut studio = shell.studio.borrow_mut();
+                body(&mut studio, &app);
+            }
+            shell.studio.borrow().publish_busy(&app);
+        });
+    });
+}
+
+/// Thread-safe handle to an active app-wide [`LoadingOverlay`](crate::ui::LoadingOverlay)
+/// task started via `Studio::start_busy`.
+#[derive(Clone)]
+pub struct BusyHandle {
+    id: u64,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl BusyHandle {
+    pub(crate) fn new(id: u64, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        Self { id, cancel }
+    }
+
+    /// Unique identifier for this busy task.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Shared cancellation flag when the task is cancellable.
+    pub fn cancel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel.clone()
+    }
+
+    /// True after the user clicked Cancel or the task was aborted.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Updates the overlay card title if this task is still active.
+    pub fn set_title(&self, title: impl Into<String>) {
+        let id = self.id;
+        let title = title.into();
+        on_ui_busy(move |studio, _| studio.update_busy_title(id, title));
+    }
+
+    /// Records a claimed `open_projects` path so closing the window releases it.
+    pub fn set_claimed_path(&self, path: String) {
+        let id = self.id;
+        on_ui_busy(move |studio, _| studio.set_busy_claimed_path(id, path));
+    }
+
+    /// Updates status, detail readout, and progress (`0.0..=1.0`, or `< 0.0`
+    /// for indeterminate pulse). Only the loading overlay is republished.
+    pub fn update(&self, status: impl Into<String>, detail: impl Into<String>, progress: f32) {
+        let id = self.id;
+        let status = status.into();
+        let detail = detail.into();
+        on_ui_busy(move |studio, _| studio.update_busy(id, status, detail, progress));
+    }
+
+    /// Clears the busy overlay (if this handle is still active) and delivers
+    /// `value` to `apply` on the event-loop thread, followed by a full publish.
+    /// `matched` is `true` if this task was still active, `false` if it was
+    /// abandoned or replaced (e.g. window or project closed mid-task).
+    pub fn finish<T: Send + 'static>(
+        &self,
+        value: T,
+        apply: impl FnOnce(&mut Studio, &App, &Models, T, bool) + Send + 'static,
+    ) {
+        let id = self.id;
+        let _ = slint::invoke_from_event_loop(move || {
+            Shell::with(|shell, app| {
+                {
+                    let mut studio = shell.studio.borrow_mut();
+                    let matched = studio.clear_busy_if(id);
+                    apply(&mut studio, &app, &shell.models, value, matched);
+                }
+                shell.studio.borrow().publish(&app, &shell.models);
+            });
+        });
+    }
+}
+
 /// Asks a native dialog on the event-loop thread with the studio
 /// unborrowed, and hands its answer to `then` with the studio borrowed,
 /// publishing after. For every file and folder dialog.
@@ -865,6 +954,269 @@ impl ArtCacheIndex {
             height: *height,
         })
     }
+}
+
+/// A filmstrip decoded off the UI thread as `Send`-safe RGB pixels.
+pub struct PreloadedStrip {
+    /// Decoded pixel buffer ready to wrap in `slint::Image::from_rgb8`.
+    pub pixels: slint::SharedPixelBuffer<slint::Rgb8Pixel>,
+    /// How many frames the picture holds.
+    pub frames: u32,
+    /// One frame's width in the picture's pixels.
+    pub frame_width: u32,
+    /// The picture's height in pixels.
+    pub height: u32,
+}
+
+/// Cached project artwork decoded off the UI thread before handing the
+/// opened project to the window.
+#[derive(Default)]
+pub struct PreloadedArt {
+    /// Pre-decoded thumbnail buffers keyed by media id.
+    pub thumbs: std::collections::HashMap<String, slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
+    /// Pre-decoded filmstrip buffers keyed by media id.
+    pub strips: std::collections::HashMap<String, PreloadedStrip>,
+    /// Pre-decoded cell window strip buffers keyed by `media_id|level|cell`.
+    pub windows: std::collections::HashMap<String, PreloadedStrip>,
+}
+
+fn decode_jpeg_rgb8(path: &std::path::Path) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    let rgb = image::open(path).ok()?.into_rgb8();
+    Some(slint::SharedPixelBuffer::clone_from_slice(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+    ))
+}
+
+/// Scans `<project>/cache/art` once and decodes every matching cached
+/// thumbnail, filmstrip, and timeline window strip into `Send`-safe pixel
+/// buffers off the UI thread. Calls `on_progress(done, total)` periodically.
+pub fn preload_project_art(
+    project: &str,
+    doc: &concat_doc::model::Model,
+    on_progress: impl Fn(usize, usize) + Send + Sync,
+) -> PreloadedArt {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let index = ArtCacheIndex::scan(project);
+    if index.is_empty() {
+        on_progress(0, 0);
+        return PreloadedArt::default();
+    }
+
+    enum Task {
+        Thumb {
+            id: String,
+            file: std::path::PathBuf,
+        },
+        Strip {
+            id: String,
+            file: std::path::PathBuf,
+            frames: u32,
+            frame_width: u32,
+            height: u32,
+        },
+        Window {
+            key: String,
+            file: std::path::PathBuf,
+            frames: u32,
+            frame_width: u32,
+            height: u32,
+        },
+    }
+
+    let mut stems: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut tasks: Vec<Task> = Vec::new();
+    for (media_id, item) in crate::doc_view::bin(doc) {
+        if item.placeholder || item.path.is_empty() || item.kind == MediaKind::Audio {
+            continue;
+        }
+        let id = media_id.to_string();
+        let stem = art_cache_stem(&id, &item.path);
+        if let Some(file) = index.thumbs.get(&stem) {
+            tasks.push(Task::Thumb {
+                id: id.clone(),
+                file: file.clone(),
+            });
+        }
+        if let Some((file, frames, frame_width, height)) = index.strips.get(&stem) {
+            tasks.push(Task::Strip {
+                id: id.clone(),
+                file: file.clone(),
+                frames: *frames,
+                frame_width: *frame_width,
+                height: *height,
+            });
+        }
+        stems.insert(id, stem);
+    }
+
+    if !index.windows.is_empty() {
+        let mut seen_windows: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (_, clip) in crate::doc_view::items(doc) {
+            let Some(media_id) = crate::doc_view::media_id(clip) else {
+                continue;
+            };
+            let Some(item) = crate::doc_view::media(doc, media_id) else {
+                continue;
+            };
+            if item.placeholder || item.path.is_empty() || item.kind != MediaKind::Video {
+                continue;
+            }
+            let Some(duration) = item
+                .length
+                .map(crate::doc_view::len_secs)
+                .filter(|seconds| *seconds > 0.0)
+            else {
+                continue;
+            };
+            let Some((from, span)) = crate::doc_view::covered(clip) else {
+                continue;
+            };
+            let (from, span) = (crate::doc_view::secs(from), crate::doc_view::dur_secs(span));
+            let (from, span) = if span < 0.0 {
+                (from + span, -span)
+            } else {
+                (from, span)
+            };
+            let start = (from / duration).clamp(0.0, 1.0);
+            let frac_span = (span / duration).clamp(0.0, 1.0);
+            let Some((level, cell)) = strip_window(start, frac_span, duration) else {
+                continue;
+            };
+            let id = media_id.to_string();
+            let key = format!("{id}|{level}|{cell}");
+            if !seen_windows.insert(key.clone()) {
+                continue;
+            }
+            let Some(stem) = stems.get(&id) else {
+                continue;
+            };
+            if let Some((file, frames, frame_width, height)) =
+                index.windows.get(&(stem.clone(), level, cell))
+            {
+                tasks.push(Task::Window {
+                    key,
+                    file: file.clone(),
+                    frames: *frames,
+                    frame_width: *frame_width,
+                    height: *height,
+                });
+            }
+        }
+    }
+
+    let total = tasks.len();
+    on_progress(0, total);
+    if total == 0 {
+        return PreloadedArt::default();
+    }
+
+    let cursor = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let last_report = Mutex::new(Instant::now());
+    let workers = if total < 8 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(total)
+    };
+
+    let run_worker = || {
+        let mut local = PreloadedArt::default();
+        loop {
+            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+            let Some(task) = tasks.get(idx) else {
+                break;
+            };
+            match task {
+                Task::Thumb { id, file } => {
+                    if let Some(pixels) = decode_jpeg_rgb8(file) {
+                        local.thumbs.insert(id.clone(), pixels);
+                    }
+                }
+                Task::Strip {
+                    id,
+                    file,
+                    frames,
+                    frame_width,
+                    height,
+                } => {
+                    if let Some(pixels) = decode_jpeg_rgb8(file) {
+                        local.strips.insert(
+                            id.clone(),
+                            PreloadedStrip {
+                                pixels,
+                                frames: *frames,
+                                frame_width: *frame_width,
+                                height: *height,
+                            },
+                        );
+                    }
+                }
+                Task::Window {
+                    key,
+                    file,
+                    frames,
+                    frame_width,
+                    height,
+                } => {
+                    if let Some(pixels) = decode_jpeg_rgb8(file) {
+                        local.windows.insert(
+                            key.clone(),
+                            PreloadedStrip {
+                                pixels,
+                                frames: *frames,
+                                frame_width: *frame_width,
+                                height: *height,
+                            },
+                        );
+                    }
+                }
+            }
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            let should_report = if finished == total {
+                true
+            } else if let Ok(mut last) = last_report.try_lock() {
+                if last.elapsed() >= Duration::from_millis(50) {
+                    *last = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_report {
+                on_progress(finished, total);
+            }
+        }
+        local
+    };
+
+    let mut out = PreloadedArt::default();
+    if workers == 1 {
+        return run_worker();
+    }
+    let locals: Vec<PreloadedArt> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(run_worker)).collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+    for local in locals {
+        out.thumbs.extend(local.thumbs);
+        out.strips.extend(local.strips);
+        out.windows.extend(local.windows);
+    }
+    out
 }
 
 fn parse_strip_dims(rest: &str) -> Option<(u32, u32, u32)> {
@@ -1190,6 +1542,93 @@ mod art_cache_index_tests {
         assert!(index.window("m-1_a", &src_str, 3, 8).is_none());
         assert!(index.strip("other", &src_str).is_none());
         assert!(index.thumb("other", &src_str).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_project_art_decodes_cached_media_and_reports_progress() {
+        use concat_doc::model::{
+            Content, Frame, Item, ItemId, Lane, LaneId, Media, MediaCut, MediaId, Model, OrderKey,
+            Sequence, SequenceId, Size, TimeMap,
+        };
+        use concat_doc::{RawId, TICKS_PER_SECOND, Tick, TickLen, TypedId};
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("concat-art-preload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.to_string_lossy().into_owned();
+        let src = dir.join("clip.mp4");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&src, b"abcdef").unwrap();
+        let src_str = src.to_string_lossy().into_owned();
+
+        // Empty/missing cache returns immediately with (0, 0).
+        let empty_doc = Model::default();
+        let empty_progress = Mutex::new(Vec::new());
+        let empty = preload_project_art(&project, &empty_doc, |done, total| {
+            empty_progress.lock().unwrap().push((done, total));
+        });
+        assert!(empty.thumbs.is_empty());
+        assert!(empty.strips.is_empty());
+        assert!(empty.windows.is_empty());
+        assert_eq!(*empty_progress.lock().unwrap(), vec![(0, 0)]);
+
+        let mut doc = Model::default();
+        let duration = TickLen::new(10 * TICKS_PER_SECOND).expect("valid duration");
+        let media = Media {
+            name: "clip.mp4".to_owned(),
+            path: src_str.clone(),
+            kind: MediaKind::Video,
+            length: Some(duration),
+            size: Size::new(1920, 1080),
+            ..Media::default()
+        };
+        let media_id = MediaId::from_raw(RawId::from_bits(1).unwrap());
+        doc.media.insert(media_id, media).unwrap();
+        let id_str = media_id.to_string();
+
+        let (level, cell) = strip_window(0.1, 0.05, 10.0).expect("window cell for short cut");
+        let seq_id = SequenceId::from_raw(RawId::from_bits(1).unwrap());
+        doc.sequences
+            .insert(seq_id, Sequence::new("Main", Frame::hd()))
+            .unwrap();
+        doc.view.showing = Some(seq_id);
+        let lane_id = LaneId::from_raw(RawId::from_bits(1).unwrap());
+        doc.lanes
+            .insert(lane_id, Lane::new(seq_id, OrderKey::middle()))
+            .unwrap();
+        let mut cut = MediaCut::whole(media_id);
+        cut.time = TimeMap::from_in(Tick::new(TICKS_PER_SECOND));
+        let item = Item::new(
+            lane_id,
+            Tick::ZERO,
+            TickLen::new(TICKS_PER_SECOND / 2).expect("valid len"),
+            Content::Media(cut),
+        );
+        let item_id = ItemId::from_raw(RawId::from_bits(1).unwrap());
+        doc.items.insert(item_id, item).unwrap();
+
+        let mut frame = concat_core::frame::Frame::black(4, 2);
+        frame.fill([100, 150, 200, 255]);
+        save_media_art_cache(&project, &id_str, &src_str, Some(&frame), Some((&frame, 2)));
+        save_window_art_cache(&project, &id_str, &src_str, level, cell, &frame, 2);
+
+        let progress = Mutex::new(Vec::new());
+        let preloaded = preload_project_art(&project, &doc, |done, total| {
+            progress.lock().unwrap().push((done, total));
+        });
+
+        assert!(preloaded.thumbs.contains_key(&id_str));
+        let strip = preloaded.strips.get(&id_str).expect("preloaded strip");
+        assert_eq!((strip.frames, strip.frame_width, strip.height), (2, 2, 2));
+        assert_eq!((strip.pixels.width(), strip.pixels.height()), (4, 2));
+        let win_key = format!("{id_str}|{level}|{cell}");
+        let win = preloaded.windows.get(&win_key).expect("preloaded window");
+        assert_eq!((win.frames, win.frame_width, win.height), (2, 2, 2));
+        let seen = progress.lock().unwrap();
+        assert_eq!(seen.first().copied(), Some((0, 3)));
+        assert_eq!(seen.last().copied(), Some((3, 3)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

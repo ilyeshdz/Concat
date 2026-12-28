@@ -2571,6 +2571,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_relink_dismiss(on_window!(|state| {
         state.handle(Msg::Relink(RelinkMsg::Dismiss));
     }));
+    app.on_loading_cancel(on_window!(|state| {
+        state.cancel_busy();
+    }));
 
     // ── the dialogs ──
     app.on_export_clicked(on_window!(|state| {
@@ -3359,7 +3362,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                 let path = path
                     .to_str()
                     .ok_or_else(|| "project directory is not valid Unicode".to_string())?;
-                shell.studio.borrow_mut().open_project_at(path)
+                if smoke == Smoke::No {
+                    shell.studio.borrow_mut().begin_open_project_at(path)
+                } else {
+                    shell.studio.borrow_mut().open_project_at(path)
+                }
             });
         if let Err(error) = opened {
             log::debug!("start: the project it was launched with did not open: {error}");

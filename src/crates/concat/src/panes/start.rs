@@ -327,12 +327,25 @@ impl StartPane {
                 );
             }
             StartMsg::FolderChosen(folder) => self.location = folder,
-            StartMsg::Create => self.create(studio),
+            StartMsg::Create => {
+                if studio.is_busy() {
+                    return;
+                }
+                self.create(studio);
+            }
             StartMsg::Open => self.open(),
-            StartMsg::OpenChosen(folder) => Self::open_chosen(&folder, &self.location, studio),
+            StartMsg::OpenChosen(folder) => {
+                if studio.is_busy() {
+                    return;
+                }
+                Self::open_chosen(&folder, &self.location, studio);
+            }
             // Anything but a draft says it is not one, rather than that it is
             // no Concat project.
             StartMsg::CapcutChosen(folder) => {
+                if studio.is_busy() {
+                    return;
+                }
                 Self::import_capcut(&folder, &self.location, studio);
             }
             StartMsg::ImportCapcut => {
@@ -351,6 +364,9 @@ impl StartPane {
             // does: the sheet is down while a card is pressed, and a notice
             // inside it would go unseen.
             StartMsg::OpenRecent(path) => {
+                if studio.is_busy() {
+                    return;
+                }
                 // A folder that has gone says so in words, not as the
                 // manifest file it could not read.
                 if !projects::is_project(Path::new(&path)) {
@@ -358,7 +374,7 @@ impl StartPane {
                     studio.recents = projects::recents(&studio.host.dirs.config);
                     return;
                 }
-                if let Err(error) = studio.open_project_at(&path) {
+                if let Err(error) = studio.begin_open_project_at(&path) {
                     studio.notify(&error, true);
                 }
             }
@@ -428,7 +444,7 @@ impl StartPane {
     /// anything else is media, and puts up the new-project sheet with the
     /// files waiting to go into the project it makes.
     fn dropped_on(&mut self, paths: Vec<PathBuf>, studio: &mut Studio) {
-        if self.busy {
+        if self.busy || studio.is_busy() {
             return;
         }
         if let Some(folder) = paths
@@ -552,7 +568,7 @@ impl StartPane {
             studio.notify(&tf("start.notConcatProjectFolder", &[&path]), true);
             return;
         }
-        if let Err(error) = studio.open_project_at(&path) {
+        if let Err(error) = studio.begin_open_project_at(&path) {
             studio.notify(&error, true);
         }
     }
@@ -560,29 +576,7 @@ impl StartPane {
     /// Makes a project of the CapCut draft in `folder` and opens it, saying
     /// how much of it came across: what did not is named in the log.
     fn import_capcut(folder: &Path, location: &str, studio: &mut Studio) {
-        let imported = concat_host::capcut::import(folder, location);
-        match imported {
-            Ok(import) => {
-                let left = import.notes.len();
-                if let Err(error) = studio.open_project(import.project) {
-                    studio.notify(&error, true);
-                    return;
-                }
-                let said = if left == 0 {
-                    t("start.capcutImported")
-                } else {
-                    tf("start.capcutImportedSome", &[&left])
-                };
-                studio.notify(&said, false);
-            }
-            Err(error) => {
-                log::error!(
-                    "project: making a project of the draft {} failed: {error}; nothing was made",
-                    folder.display()
-                );
-                studio.notify(&tf("start.capcutImportFailed", &[&error]), true);
-            }
-        }
+        studio.begin_import_capcut(folder.to_path_buf(), location.to_owned());
     }
 
     /// The first untitled name with no folder of that name where the sheet

@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah
+
+import { I18n } from "../i18n.slint";
+import { Button } from "../primitives/modal.slint";
+import { Theme } from "../theme/theme.slint";
+
+export struct LoadingData {
+    open: bool,
+    title: string,
+    status: string,
+    detail: string,
+    note: string,
+    /// 0..=1 when determinate; negative (< 0) for indeterminate pulse.
+    progress: float,
+    cancellable: bool,
+    cancelling: bool,
+}
+
+// Shown over the launch screen or workspace while a heavy task (opening a
+// project, relinking missing media, importing folders, clearing cache,
+// templates, CapCut import) runs on a background worker so the window stays
+// responsive instead of freezing.
+export component LoadingOverlay inherits Rectangle {
+    in property <LoadingData> data;
+
+    callback cancel();
+
+    visible: root.data.open;
+    background: Theme.overlay;
+
+    // Blocks accidental clicks into the launch screen or workspace behind it.
+    TouchArea { }
+
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: Math.min(420px, root.width - 48px);
+        height: card-body.preferred-height;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.line-strong;
+        border-radius: Theme.r-xl;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: #00000059;
+        clip: true;
+
+        TouchArea { }
+
+        card-body := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                if root.data.open: VerticalLayout {
+                    alignment: center;
+                    Path {
+                        // Three quarters of a ring, turning once a second.
+                        property <angle> at: Math.mod(animation-tick() / 1ms, 1000) * 0.36deg;
+                        property <float> r: 6.5;
+
+                        width: 18px;
+                        height: 18px;
+                        viewbox-width: 18;
+                        viewbox-height: 18;
+                        stroke: Theme.accent;
+                        stroke-width: 2px;
+                        MoveTo { x: 9 + parent.r * Math.cos(parent.at); y: 9 + parent.r * Math.sin(parent.at); }
+                        ArcTo {
+                            x: 9 + parent.r * Math.cos(parent.at + 270deg);
+                            y: 9 + parent.r * Math.sin(parent.at + 270deg);
+                            radius-x: parent.r;
+                            radius-y: parent.r;
+                            large-arc: true;
+                            sweep: true;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.data.title;
+                    color: Theme.fg;
+                    font-family: Theme.font;
+                    font-size: Theme.fs-xl;
+                    font-weight: Theme.weight-title;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.field;
+                clip: true;
+
+                if root.data.progress >= 0.0: Rectangle {
+                    x: 0;
+                    y: 0;
+                    height: parent.height;
+                    width: parent.width * Math.max(0.0, Math.min(1.0, root.data.progress));
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+
+                if root.data.open && root.data.progress < 0.0: Rectangle {
+                    property <float> t: Math.mod(animation-tick() / 1ms, 1300) / 1300;
+                    width: parent.width * 0.34;
+                    height: parent.height;
+                    x: -self.width + (parent.width + self.width) * t;
+                    y: 0;
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: root.data.status;
+                    color: Theme.fg;
+                    font-family: Theme.font;
+                    font-size: Theme.fs;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                if root.data.detail != "": Text {
+                    text: root.data.detail;
+                    color: Theme.fg-dim;
+                    font-family: Theme.font-technical;
+                    font-size: Theme.fs-sm;
+                }
+            }
+
+            if root.data.note != "": Text {
+                text: root.data.note;
+                color: Theme.fg-muted;
+                font-family: Theme.font;
+                font-size: Theme.fs-sm;
+                wrap: word-wrap;
+            }
+
+            if root.data.cancellable: HorizontalLayout {
+                alignment: end;
+
+                Button {
+                    label: root.data.cancelling ? I18n.t("loading.cancelling") : I18n.t("common.cancel");
+                    enabled: !root.data.cancelling;
+                    clicked => { root.cancel(); }
+                }
+            }
+        }
+    }
+}

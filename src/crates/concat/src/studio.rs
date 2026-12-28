@@ -69,6 +69,8 @@ mod masking;
 mod masks;
 use masking::{MaskFrame, MaskGrip};
 mod bin;
+mod busy;
+pub use busy::BusyTask;
 mod chains;
 mod consolidate;
 #[cfg(test)]
@@ -108,10 +110,11 @@ use crate::format::{
 };
 use crate::grading;
 use crate::host::{
-    ArtCacheIndex, CachedStrip, Host, MediaArt, MediaPoster, WindowArt, image_at, image_of,
-    media_peaks, media_poster, media_strip, on_ui_in_project, spawn, spawn_art, spawn_in_project,
-    spawn_long, spawn_long_in_project, spawn_poster, spawn_strip, spawn_wave, strip_window,
-    window_art, window_span, window_start,
+    ArtCacheIndex, BusyHandle, CachedStrip, Host, MediaArt, MediaPoster, PreloadedArt,
+    PreloadedStrip, WindowArt, image_at, image_of, media_peaks, media_poster, media_strip,
+    on_ui_in_project, preload_project_art, spawn, spawn_art, spawn_in_project,
+    spawn_long_in_project, spawn_poster, spawn_strip, spawn_wave, strip_window, window_art,
+    window_span, window_start,
 };
 use crate::i18n::{self, t, tf};
 use crate::keymap;
@@ -234,6 +237,17 @@ impl From<CachedStrip> for Strip {
     fn from(strip: CachedStrip) -> Self {
         Self {
             image: strip.image,
+            frames: strip.frames as i32,
+            frame_width: strip.frame_width as i32,
+            height: strip.height as i32,
+        }
+    }
+}
+
+impl From<PreloadedStrip> for Strip {
+    fn from(strip: PreloadedStrip) -> Self {
+        Self {
+            image: slint::Image::from_rgb8(strip.pixels),
             frames: strip.frames as i32,
             frame_width: strip.frame_width as i32,
             height: strip.height as i32,
@@ -1129,6 +1143,9 @@ pub struct Studio {
     pub media: crate::panes::media_bin::MediaBin,
     /// True while `self.media` is temporarily swapped out inside `Studio::handle`.
     media_in_update: bool,
+    /// Active app-wide background task shown by `LoadingOverlay`.
+    pub busy: Option<BusyTask>,
+    next_busy_id: u64,
     /// The bin cards' pictures by media id. Kept on `Studio` rather than on
     /// `MediaBin` so `after_change()` during `MediaMsg` still sees them.
     pub thumbs: HashMap<String, slint::Image>,
@@ -3201,6 +3218,8 @@ impl Studio {
             saved_templates,
             media: crate::panes::media_bin::MediaBin::default(),
             media_in_update: false,
+            busy: None,
+            next_busy_id: 0,
             thumbs: HashMap::new(),
             peaks: HashMap::new(),
             beats: HashMap::new(),

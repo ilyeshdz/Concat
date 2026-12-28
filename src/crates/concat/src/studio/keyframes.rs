@@ -1991,6 +1991,7 @@ impl Studio {
             |data| app.set_relink(data),
         );
         app.set_confirm(self.confirm_data());
+        self.publish_busy(app);
 
         // The speech sheets, and the lists they choose from.
         let transcribers = installed(&self.settings.transcribers);

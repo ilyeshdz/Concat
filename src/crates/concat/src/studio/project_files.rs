@@ -89,7 +89,7 @@ impl Studio {
             return;
         }
         let name = next_template_project_name(&info.name, &location);
-        choose_template_slots(info, location, name, 0, Vec::new());
+        choose_template_slots(self, info, location, name, 0, Vec::new());
     }
 
     /// [`Studio::open_project`], which says how it went.
@@ -155,133 +155,326 @@ impl Studio {
                         info.name
                     );
                 }
-                self.pause();
-                // Copies of every video, which earlier builds wrote here on
-                // import: gigabytes nothing reads any more.
-                let copies = std::path::Path::new(session.path())
-                    .join("cache")
-                    .join("proxy");
-                crate::host::spawn_detached(move || {
-                    if copies.is_dir()
-                        && let Err(error) = std::fs::remove_dir_all(&copies)
-                    {
-                        log::warn!("project: {} was not removed: {error}", copies.display());
-                    }
-                });
-                self.session = Some(session);
-                self.refresh_document();
-                self.unread_pending = None;
-                // The dialog starts this project blank: nothing put off in
-                // another is carried in, and what this one cannot find is
-                // asked about below.
-                self.relink = Default::default();
-                crate::host::next_project_epoch();
-                self.forget_art();
-                self.art_failed.clear();
-                self.art_stamp = None;
-                self.window_failed.clear();
-                self.echo = None;
-                self.dirty = false;
-                self.project_name = info.name.clone();
-                self.export.name = projects::folder_name(&info.name);
-                // Destination: a Browse pick remembered for this project, or
-                // the project folder - also when the pick has since gone (a
-                // drive unplugged, a folder deleted), so an export is never
-                // sent somewhere it cannot be written. Resolution is set when
-                // the sheet opens.
-                self.export.folder = self
-                    .prefs
-                    .export_folders
-                    .get(&info.path)
-                    .filter(|folder| std::path::Path::new(folder.as_str()).is_dir())
-                    .cloned()
-                    .unwrap_or_else(|| info.path.clone());
-                self.selection.clear();
-                self.transition_selected = None;
-                self.media.reset();
-                self.playhead = 0.0;
-                self.handle(crate::panes::Msg::Timeline(
-                    crate::panes::timeline::TimelineMsg::Reset,
-                ));
-                self.on_start = false;
-                self.handle(crate::panes::Msg::Monitor(
-                    crate::panes::monitor::MonitorMsg::Opened,
-                ));
-                self.recents = projects::recents(&self.host.dirs.config);
-                self.host.monitor.clear();
-                self.audition = None;
-                self.revision += 1;
-                self.flat = None;
-                self.sync_audio();
-                self.request_media_art();
-                self.request_preview();
-                self.fetch_project_fonts();
-                self.ensure_cutouts();
-                self.ensure_stabilizers();
-                self.ensure_voices();
-                self.ensure_regions();
-                self.follow_transcript();
-
-                // Effects this build no longer has, named once as the project
-                // opens: their links stay in the clips, marked not installed.
-                let retired = retired_effects(self.committed());
-                if !retired.is_empty() {
-                    self.notify(&tf("studio.retiredEffects", &[&retired.join(", ")]), false);
-                }
-                // Effects that open as the ones standing in for them: the
-                // document changes when it is next saved, so say so.
-                let upgraded = self
-                    .session
-                    .as_ref()
-                    .map(|session| upgraded_effects(session.upgraded()))
-                    .unwrap_or_default();
-                if !upgraded.is_empty() {
-                    self.notify(
-                        &tf("studio.upgradedEffects", &[&upgraded.join(", ")]),
-                        false,
-                    );
-                }
-                // Parts of the file this build cannot read - from a newer
-                // Concat, or damaged - are kept in it unchanged, and the
-                // person told once, after the other notices of this open.
-                // A project of an earlier Concat, just made into one of
-                // this one, is said instead: its document is new, so it
-                // has nothing unread.
-                let unread = self.session.as_ref().and_then(|session| {
-                    session
-                        .imported()
-                        .map(earlier_notice)
-                        .or_else(|| unread_notice(session.notes()))
-                });
-
-                // Files that are gone are asked after.
-                if self.session.is_some() {
-                    let missing = crate::panes::relink::missing_media(self.committed());
-                    if !missing.is_empty() {
-                        self.handle(crate::panes::Msg::Relink(
-                            crate::panes::relink::RelinkMsg::Show(missing),
-                        ));
-                    }
-                }
-                // The relink dialog opening now would hide the notice while
-                // the person deals with it: it waits for the dialog to close.
-                if let Some(notice) = unread {
-                    if self.relink.open {
-                        self.unread_pending = Some(notice);
-                    } else {
-                        self.warn(&notice);
-                    }
-                }
-                // Voiceovers still recording when Concat last let this
-                // project go without them - a crash, a quit without saving
-                // - go back in Media.
-                crate::panes::voiceover::recover_lost_takes(self, saved);
+                let recents = projects::recents(&self.host.dirs.config);
+                let missing = crate::panes::relink::missing_media(&session.document());
+                self.install_opened_project(info, session, saved, recents, missing, None);
                 Ok(())
             }
             Err(error) => {
                 self.host.open_projects.release(&info.path);
                 Err(error)
             }
+        }
+    }
+
+    /// Installs an already-opened [`Session`] into the window state. When
+    /// `preloaded` is `Some`, all cached artwork was already decoded off the
+    /// UI thread and `cache/art` is not scanned or decoded on this thread.
+    fn install_opened_project(
+        &mut self,
+        info: ProjectInfo,
+        session: Session,
+        saved: Option<std::time::SystemTime>,
+        recents: Vec<projects::Recent>,
+        missing: Vec<crate::panes::relink::MissingMedia>,
+        preloaded: Option<PreloadedArt>,
+    ) {
+        self.pause();
+        // Copies of every video, which earlier builds wrote here on
+        // import: gigabytes nothing reads any more.
+        let copies = std::path::Path::new(session.path())
+            .join("cache")
+            .join("proxy");
+        crate::host::spawn_detached(move || {
+            if copies.is_dir()
+                && let Err(error) = std::fs::remove_dir_all(&copies)
+            {
+                log::warn!("project: {} was not removed: {error}", copies.display());
+            }
+        });
+        self.session = Some(session);
+        self.refresh_document();
+        self.unread_pending = None;
+        // The dialog starts this project blank: nothing put off in
+        // another is carried in, and what this one cannot find is
+        // asked about below.
+        self.relink = Default::default();
+        crate::host::next_project_epoch();
+        self.forget_art();
+        self.art_failed.clear();
+        self.art_stamp = None;
+        self.window_failed.clear();
+        self.echo = None;
+        self.dirty = false;
+        self.project_name = info.name.clone();
+        self.export.name = projects::folder_name(&info.name);
+        // Destination: a Browse pick remembered for this project, or
+        // the project folder - also when the pick has since gone (a
+        // drive unplugged, a folder deleted), so an export is never
+        // sent somewhere it cannot be written. Resolution is set when
+        // the sheet opens.
+        self.export.folder = self
+            .prefs
+            .export_folders
+            .get(&info.path)
+            .filter(|folder| std::path::Path::new(folder.as_str()).is_dir())
+            .cloned()
+            .unwrap_or_else(|| info.path.clone());
+        self.selection.clear();
+        self.transition_selected = None;
+        self.media.reset();
+        self.playhead = 0.0;
+        self.handle(crate::panes::Msg::Timeline(
+            crate::panes::timeline::TimelineMsg::Reset,
+        ));
+        self.on_start = false;
+        self.handle(crate::panes::Msg::Monitor(
+            crate::panes::monitor::MonitorMsg::Opened,
+        ));
+        self.recents = recents;
+        self.host.monitor.clear();
+        self.audition = None;
+        self.revision += 1;
+        self.flat = None;
+        self.sync_audio();
+        if let Some(preloaded) = preloaded {
+            for (id, pixels) in preloaded.thumbs {
+                self.thumbs.insert(id, slint::Image::from_rgb8(pixels));
+            }
+            for (id, strip) in preloaded.strips {
+                self.strips.insert(id, strip.into());
+            }
+            for (key, window) in preloaded.windows {
+                self.windows.insert(key, window.into());
+            }
+            self.request_media_art_with_cache(false);
+        } else {
+            self.request_media_art();
+        }
+        self.request_preview();
+        self.fetch_project_fonts();
+        self.ensure_cutouts();
+        self.ensure_stabilizers();
+        self.ensure_voices();
+        self.ensure_regions();
+        self.follow_transcript();
+
+        // Effects this build no longer has, named once as the project
+        // opens: their links stay in the clips, marked not installed.
+        let retired = retired_effects(self.committed());
+        if !retired.is_empty() {
+            self.notify(&tf("studio.retiredEffects", &[&retired.join(", ")]), false);
+        }
+        // Effects that open as the ones standing in for them: the
+        // document changes when it is next saved, so say so.
+        let upgraded = self
+            .session
+            .as_ref()
+            .map(|session| upgraded_effects(session.upgraded()))
+            .unwrap_or_default();
+        if !upgraded.is_empty() {
+            self.notify(
+                &tf("studio.upgradedEffects", &[&upgraded.join(", ")]),
+                false,
+            );
+        }
+        // Parts of the file this build cannot read - from a newer
+        // Concat, or damaged - are kept in it unchanged, and the
+        // person told once, after the other notices of this open.
+        // A project of an earlier Concat, just made into one of
+        // this one, is said instead: its document is new, so it
+        // has nothing unread.
+        let unread = self.session.as_ref().and_then(|session| {
+            session
+                .imported()
+                .map(earlier_notice)
+                .or_else(|| unread_notice(session.notes()))
+        });
+
+        // Files that are gone are asked after.
+        if self.session.is_some() && !missing.is_empty() {
+            self.handle(crate::panes::Msg::Relink(
+                crate::panes::relink::RelinkMsg::Show(missing),
+            ));
+        }
+        // The relink dialog opening now would hide the notice while
+        // the person deals with it: it waits for the dialog to close.
+        if let Some(notice) = unread {
+            if self.relink.open {
+                self.unread_pending = Some(notice);
+            } else {
+                self.warn(&notice);
+            }
+        }
+        // Voiceovers still recording when Concat last let this
+        // project go without them - a crash, a quit without saving
+        // - go back in Media.
+        crate::panes::voiceover::recover_lost_takes(self, saved);
+    }
+
+    fn log_opened(&self, name: &str, began: std::time::Instant) {
+        if self.session.is_some() {
+            let doc = self.committed();
+            let tracks = match doc_view::lanes(doc).len() {
+                1 => "1 track".to_owned(),
+                count => format!("{count} tracks"),
+            };
+            log::info!(
+                "project: opened {name} in {} · {tracks}, {}, {}",
+                concat_log::span(began.elapsed()),
+                clips_of(doc_view::items(doc).len()),
+                concat_log::span(std::time::Duration::from_secs_f64(
+                    doc_view::secs(doc_view::duration(doc)).max(0.0)
+                )),
+            );
+        }
+    }
+
+    fn claim_project_lock(&self, path: &str) -> Result<(), String> {
+        match self
+            .host
+            .open_projects
+            .claim(path, concat_api::Holder::Window)
+        {
+            Ok(()) => Ok(()),
+            Err(concat_api::Refusal::Here(_)) => Err(t("studio.projectOpenThroughRemote")),
+            Err(concat_api::Refusal::Elsewhere(owner)) => {
+                let pid = owner
+                    .pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                log::debug!("project: {path} is held by process {pid}");
+                Err(tf("studio.projectOpenElsewhere", &[&pid]))
+            }
+        }
+    }
+
+    /// Opens an existing project folder on a background thread while keeping
+    /// the window responsive and displaying `LoadingOverlay`.
+    pub fn begin_open_project_at(&mut self, path: &str) -> Result<(), String> {
+        if self.is_busy() {
+            return Ok(());
+        }
+        if let Some(open) = self
+            .session
+            .as_ref()
+            .map(|session| session.path().to_owned())
+        {
+            if same_folder(&open, path) {
+                log::debug!("project: {} is already open", self.project_name);
+                return Ok(());
+            }
+            self.save_and_release()
+                .map_err(|error| tf("studio.couldNotSave", &[&error]))?;
+        }
+        self.claim_project_lock(path)?;
+        self.carry_from(Some(concat_host::carried::folder(std::path::Path::new(
+            path,
+        ))));
+
+        let initial_name = self
+            .recents
+            .iter()
+            .find(|recent| same_folder(&recent.info.path, path))
+            .map(|recent| recent.info.name.clone())
+            .unwrap_or_else(|| file_name_of(path));
+        let handle = self.start_busy(
+            tf("loading.projectTitle", &[&initial_name]),
+            t("loading.openingProject"),
+            t("loading.projectNote"),
+            false,
+            false,
+        );
+        self.set_busy_claimed_path(handle.id(), path.to_owned());
+
+        let began = std::time::Instant::now();
+        let config_dir = self.host.dirs.config.clone();
+        let path_owned = path.to_owned();
+        let handle_id = handle.id();
+        let spawned = std::thread::Builder::new()
+            .name("concat-open".to_owned())
+            .spawn(move || {
+                let result = load_project_bundle(&handle, &path_owned, &config_dir);
+                finish_open_project(handle, path_owned, None, None, result, began);
+            });
+        if let Err(error) = spawned {
+            self.clear_busy_if(handle_id);
+            self.host.open_projects.release(path);
+            return Err(format!("could not start background loader: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Imports a CapCut draft and opens the resulting Concat project on a
+    /// background thread while displaying `LoadingOverlay`.
+    pub fn begin_import_capcut(&mut self, folder: std::path::PathBuf, location: String) {
+        if self.is_busy() {
+            return;
+        }
+        if self.session.is_some()
+            && let Err(error) = self.save_and_release()
+        {
+            self.notify(&tf("studio.couldNotSave", &[&error]), true);
+            return;
+        }
+        let draft_name = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "CapCut draft".to_owned());
+        let handle = self.start_busy(
+            tf("loading.importingCapcutTitle", &[&draft_name]),
+            t("loading.importingCapcut"),
+            t("loading.importingCapcutNote"),
+            false,
+            false,
+        );
+        let handle_id = handle.id();
+
+        let began = std::time::Instant::now();
+        let config_dir = self.host.dirs.config.clone();
+        let open_projects = self.host.open_projects.clone();
+        let spawned = std::thread::Builder::new()
+            .name("concat-open".to_owned())
+            .spawn(move || {
+                let imported = concat_host::capcut::import(&folder, &location);
+                let import = match imported {
+                    Ok(import) => import,
+                    Err(error) => {
+                        log::error!(
+                            "project: making a project of the draft {} failed: {error}; nothing was made",
+                            folder.display()
+                        );
+                        let msg = tf("start.capcutImportFailed", &[&error]);
+                        handle.finish(msg, |studio, _, _, msg, matched| {
+                            if matched {
+                                studio.notify(&msg, true);
+                            }
+                        });
+                        return;
+                    }
+                };
+                let project_path = import.project.path.clone();
+                let notes_count = import.notes.len();
+                if let Err(refusal) = open_projects.claim(&project_path, concat_api::Holder::Window)
+                {
+                    let msg = claim_refusal_message(refusal);
+                    finish_open_project(handle, project_path, None, None, Err(msg), began);
+                    return;
+                }
+                handle.set_claimed_path(project_path.clone());
+                handle.set_title(tf("loading.projectTitle", &[&import.project.name]));
+                handle.update(t("loading.readingTimeline"), "", -1.0);
+                let result = load_opened_info(&handle, import.project, &config_dir);
+                let said = if notes_count == 0 {
+                    t("start.capcutImported")
+                } else {
+                    tf("start.capcutImportedSome", &[&notes_count])
+                };
+                finish_open_project(handle, project_path, Some(said), None, result, began);
+            });
+        if let Err(error) = spawned {
+            self.clear_busy_if(handle_id);
+            self.notify(&format!("could not start background loader: {error}"), true);
         }
     }
 
@@ -368,6 +561,9 @@ impl Studio {
 
     /// Clears all cached artwork and waveforms from the current project.
     pub fn clear_project_cache(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let Some(path) = self
             .session
             .as_ref()
@@ -375,12 +571,37 @@ impl Studio {
         else {
             return;
         };
-        match concat_host::projects::clear_cache(&path) {
-            Ok(count) => self.notify(&format!("Cleared {count} cache files"), false),
-            Err(error) => self.notify(&format!("Cache clear failed: {error}"), true),
+        let handle = self.start_busy(
+            t("loading.clearingCacheTitle"),
+            t("loading.clearingCache"),
+            t("loading.clearingCacheNote"),
+            false,
+            true,
+        );
+        let handle_id = handle.id();
+        let spawned = std::thread::Builder::new()
+            .name("concat-cache-clear".to_owned())
+            .spawn(move || {
+                let result = concat_host::projects::clear_cache(&path);
+                handle.finish(result, |studio, _, _, result, matched| {
+                    if !matched {
+                        return;
+                    }
+                    studio.forget_art();
+                    studio.art_failed.clear();
+                    studio.window_failed.clear();
+                    match result {
+                        Ok(count) => studio.notify(&format!("Cleared {count} cache files"), false),
+                        Err(error) => studio.notify(&format!("Cache clear failed: {error}"), true),
+                    }
+                    studio.request_media_art();
+                    studio.request_preview();
+                });
+            });
+        if let Err(error) = spawned {
+            self.clear_busy_if(handle_id);
+            self.notify(&format!("Cache clear failed: {error}"), true);
         }
-        self.request_media_art();
-        self.request_preview();
     }
 
     /// Saves, then closes the session and returns to the launch screen.
@@ -399,6 +620,7 @@ impl Studio {
     /// [`Studio::close_project`] without the notice: the project saved, then
     /// let go, or left open when the save fails.
     fn save_and_release(&mut self) -> Result<(), String> {
+        self.abort_busy_on_close();
         log::debug!("project: closing {}", self.project_name);
         // Words still being typed land in the save, not on the floor.
         self.flush_commit();
@@ -443,6 +665,7 @@ impl Studio {
     /// Lets the open project go, unsaved: what `close_project` does once
     /// the save has landed, and what quitting without saving does instead.
     pub(super) fn release_project(&mut self) {
+        self.abort_project_busy();
         self.host.cutouts.cancel();
         self.host.stabilizers.cancel();
         self.host.enhancers.cancel();
@@ -655,6 +878,135 @@ pub(super) struct LostLook {
     again: bool,
 }
 
+type OpenedBundle = (
+    ProjectInfo,
+    Session,
+    Option<std::time::SystemTime>,
+    Vec<projects::Recent>,
+    Vec<crate::panes::relink::MissingMedia>,
+    PreloadedArt,
+);
+
+fn claim_refusal_message(refusal: concat_api::Refusal) -> String {
+    match refusal {
+        concat_api::Refusal::Here(_) => t("studio.projectOpenThroughRemote"),
+        concat_api::Refusal::Elsewhere(owner) => {
+            let pid = owner
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            tf("studio.projectOpenElsewhere", &[&pid])
+        }
+    }
+}
+
+fn load_project_bundle(
+    handle: &BusyHandle,
+    path: &str,
+    config_dir: &std::path::Path,
+) -> Result<OpenedBundle, String> {
+    let info = projects::open(path)?;
+    load_opened_info(handle, info, config_dir)
+}
+
+fn load_opened_info(
+    handle: &BusyHandle,
+    info: ProjectInfo,
+    config_dir: &std::path::Path,
+) -> Result<OpenedBundle, String> {
+    handle.set_title(tf("loading.projectTitle", &[&info.name]));
+    handle.update(t("loading.readingTimeline"), "", -1.0);
+    let saved = std::fs::metadata(projects::manifest_path(std::path::Path::new(&info.path)))
+        .and_then(|meta| meta.modified())
+        .ok();
+    let session = Session::open_info(&info)?;
+    if let Err(error) = projects::remember(config_dir, &info) {
+        log::warn!(
+            "project: adding {} to Recents failed: {error}; it opens all the same",
+            info.name
+        );
+    }
+    let recents = projects::recents(config_dir);
+    let doc = session.document();
+    handle.update(t("loading.checkingMedia"), "", -1.0);
+    let missing = crate::panes::relink::missing_media(&doc);
+    handle.update(t("loading.loadingCache"), "", 0.0);
+    let preloaded = preload_project_art(session.path(), &doc, |done, total| {
+        if total > 0 {
+            handle.update(
+                t("loading.loadingCache"),
+                tf("loading.assetsCount", &[&done, &total]),
+                done as f32 / total as f32,
+            );
+        }
+    });
+    handle.update(t("loading.preparingWorkspace"), "", 1.0);
+    Ok((info, session, saved, recents, missing, preloaded))
+}
+
+fn finish_open_project(
+    handle: BusyHandle,
+    path: String,
+    after_notice: Option<String>,
+    remember_location: Option<String>,
+    result: Result<OpenedBundle, String>,
+    began: std::time::Instant,
+) {
+    handle.finish(result, move |studio, _, _, result, matched| {
+        if !matched {
+            if !path.is_empty() {
+                studio.host.open_projects.release(&path);
+            }
+            return;
+        }
+        match result {
+            Ok((info, session, saved, recents, missing, preloaded)) => {
+                let name = info.name.clone();
+                let made = std::path::PathBuf::from(&info.path);
+                studio.install_opened_project(
+                    info,
+                    session,
+                    saved,
+                    recents,
+                    missing,
+                    Some(preloaded),
+                );
+                if let Some(saved_location) = remember_location {
+                    studio.start.location = saved_location;
+                    if studio.prefs.remember_project_folder(&made) {
+                        studio.prefs.save(&studio.host.dirs);
+                    }
+                }
+                studio.log_opened(&name, began);
+                if studio.dock.contains(crate::ui::PaneKind::Speech) && !studio.speech.running {
+                    studio.handle(crate::panes::Msg::Speech(
+                        crate::panes::speech::SpeechMsg::Open,
+                    ));
+                }
+                if let Some(notice) = after_notice {
+                    studio.notify(&notice, false);
+                }
+                studio.refresh_art();
+            }
+            Err(error) => {
+                if !path.is_empty() {
+                    studio.host.open_projects.release(&path);
+                }
+                let left = if studio.session.is_some() {
+                    format!("{} stays open", studio.project_name)
+                } else {
+                    "the launch screen stays up".to_owned()
+                };
+                log::error!(
+                    "project: opening {} failed: {error}; {left}",
+                    file_name_of(&path)
+                );
+                studio.notify(&error, true);
+            }
+        }
+    });
+}
+
 fn next_template_project_name(template_name: &str, location: &str) -> String {
     let mut suffix = 1u32;
     loop {
@@ -674,6 +1026,7 @@ fn next_template_project_name(template_name: &str, location: &str) -> String {
 }
 
 fn choose_template_slots(
+    studio: &mut Studio,
     info: concat_host::templates::TemplateInfo,
     location: String,
     name: String,
@@ -681,28 +1034,61 @@ fn choose_template_slots(
     fills: Vec<concat_host::templates::SlotFill>,
 ) {
     let Some(slot) = info.slots.get(index).cloned() else {
+        if studio.is_busy() {
+            return;
+        }
+        if studio.session.is_some()
+            && let Err(error) = studio.save_and_release()
+        {
+            studio.notify(&tf("studio.couldNotSave", &[&error]), true);
+            return;
+        }
         let template_path = info.path;
         let saved_location = location.clone();
-        spawn_long(
-            move || templates::instantiate(&template_path, &location, &name, fills),
-            move |studio, _, _, result| match result {
-                Ok(project) => {
-                    let made = std::path::PathBuf::from(&project.path);
-                    match studio.open_project(project) {
-                        Ok(()) => {
-                            studio.start.location = saved_location;
-                            // Remembered as the sheet's Create remembers:
-                            // the absolute folder the project went in.
-                            if studio.prefs.remember_project_folder(&made) {
-                                studio.prefs.save(&studio.host.dirs);
-                            }
-                        }
-                        Err(error) => studio.notify(&error, true),
-                    }
-                }
-                Err(error) => studio.notify(&error, true),
-            },
+        let config_dir = studio.host.dirs.config.clone();
+        let open_projects = studio.host.open_projects.clone();
+        let began = std::time::Instant::now();
+        let handle = studio.start_busy(
+            tf("loading.creatingProjectTitle", &[&name]),
+            t("loading.unpackingTemplate"),
+            t("loading.unpackingTemplateNote"),
+            false,
+            false,
         );
+        let handle_id = handle.id();
+        let spawned = std::thread::Builder::new()
+            .name("concat-open".to_owned())
+            .spawn(move || {
+                let project = match templates::instantiate(&template_path, &location, &name, fills)
+                {
+                    Ok(project) => project,
+                    Err(error) => {
+                        finish_open_project(handle, String::new(), None, None, Err(error), began);
+                        return;
+                    }
+                };
+                let project_path = project.path.clone();
+                if let Err(refusal) = open_projects.claim(&project_path, concat_api::Holder::Window)
+                {
+                    let msg = claim_refusal_message(refusal);
+                    finish_open_project(handle, project_path, None, None, Err(msg), began);
+                    return;
+                }
+                handle.set_claimed_path(project_path.clone());
+                let result = load_opened_info(&handle, project, &config_dir);
+                finish_open_project(
+                    handle,
+                    project_path,
+                    None,
+                    Some(saved_location),
+                    result,
+                    began,
+                );
+            });
+        if let Err(error) = spawned {
+            studio.clear_busy_if(handle_id);
+            studio.notify(&format!("could not start background loader: {error}"), true);
+        }
         return;
     };
 
@@ -736,7 +1122,7 @@ fn choose_template_slots(
                 Ok(fill) => {
                     let mut fills = fills;
                     fills.push(fill);
-                    choose_template_slots(info, location, name, index + 1, fills);
+                    choose_template_slots(studio, info, location, name, index + 1, fills);
                 }
                 Err(error) => studio.notify(&error, true),
             },

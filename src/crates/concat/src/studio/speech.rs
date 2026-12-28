@@ -302,6 +302,9 @@ impl Studio {
     }
 
     pub fn save_template(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -310,16 +313,35 @@ impl Studio {
         let path = session.path().to_owned();
         let name = format!("{} template", self.project_name);
         let config = self.host.dirs.config.clone();
-        spawn_long(
-            move || templates::save(&config, &document, &settings, &path, &name),
-            |studio, _, _, result| match result {
-                Ok(info) => {
-                    studio.notify(&tf("studio.savedTemplate", &[&info.name]), false);
-                    studio.saved_templates = templates::list(&studio.host.dirs.config);
-                }
-                Err(error) => studio.notify(&error, true),
-            },
+        let handle = self.start_busy(
+            t("loading.savingTemplateTitle"),
+            t("loading.savingTemplate"),
+            t("loading.savingTemplateNote"),
+            false,
+            true,
         );
+        let handle_id = handle.id();
+        let spawned = std::thread::Builder::new()
+            .name("concat-template".to_owned())
+            .spawn(move || {
+                let result = templates::save(&config, &document, &settings, &path, &name);
+                handle.finish(result, |studio, _, _, result, matched| {
+                    if !matched {
+                        return;
+                    }
+                    match result {
+                        Ok(info) => {
+                            studio.notify(&tf("studio.savedTemplate", &[&info.name]), false);
+                            studio.saved_templates = templates::list(&studio.host.dirs.config);
+                        }
+                        Err(error) => studio.notify(&error, true),
+                    }
+                });
+            });
+        if let Err(error) = spawned {
+            self.clear_busy_if(handle_id);
+            self.notify(&format!("could not start template saver: {error}"), true);
+        }
     }
 
     /// Whether a sheet covers the editor - Export, Settings, the project
@@ -333,5 +355,6 @@ impl Studio {
             || self.relink.open
             || self.confirm.is_some()
             || self.speech.new_voice.open
+            || self.busy.is_some()
     }
 }

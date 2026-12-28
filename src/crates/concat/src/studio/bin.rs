@@ -32,6 +32,13 @@ impl Studio {
     /// that plays another of its media's streams, that stream's waveform
     /// too, so a lane shows the sound it will make.
     pub(crate) fn request_media_art(&mut self) {
+        self.request_media_art_with_cache(true);
+    }
+
+    /// Like [`Studio::request_media_art`], optionally skipping synchronous
+    /// `cache/art` disk lookups when a background open worker has already
+    /// preloaded all cached thumbnails, filmstrips, and window strips.
+    pub(super) fn request_media_art_with_cache(&mut self, check_disk_cache: bool) {
         // A song's beats are heard alongside its waveform; see beats.rs.
         self.request_beats();
         let Some(session) = self.session.as_ref() else {
@@ -103,7 +110,7 @@ impl Studio {
         // decoded, never after a filmstrip - its own, or those of every
         // file imported before it.
         // Index `cache/art` at most once per scan instead of calling `read_dir`
-        // for every media item that needs cached artwork restored.
+        // for every media item that needs a strip restored.
         let mut cache_index: Option<ArtCacheIndex> = None;
         for want in wanted {
             let Want {
@@ -130,18 +137,22 @@ impl Studio {
             // concat-media; thumbnails and filmstrips are what used to be
             // recreated on every project open.
             let mut missing = self.missing_art(&id, &kind, has_audio);
-            let want_poster = missing.poster && !self.thumbs.contains_key(&id);
-            let want_strip = (missing.strip || (missing.poster && kind == model::MediaKind::Image))
-                && !self.strips.contains_key(&id);
-            if want_poster || want_strip {
-                let index = cache_index.get_or_insert_with(|| ArtCacheIndex::scan(&project_path));
-                if want_poster && let Some(image) = index.thumb(&id, &path) {
-                    self.thumbs.insert(id.clone(), image);
+            if check_disk_cache {
+                let want_poster = missing.poster && !self.thumbs.contains_key(&id);
+                let want_strip = (missing.strip
+                    || (missing.poster && kind == model::MediaKind::Image))
+                    && !self.strips.contains_key(&id);
+                if want_poster || want_strip {
+                    let index =
+                        cache_index.get_or_insert_with(|| ArtCacheIndex::scan(&project_path));
+                    if want_poster && let Some(image) = index.thumb(&id, &path) {
+                        self.thumbs.insert(id.clone(), image);
+                    }
+                    if want_strip && let Some(strip) = index.strip(&id, &path) {
+                        self.strips.insert(id.clone(), strip.into());
+                    }
+                    missing = self.missing_art(&id, &kind, has_audio);
                 }
-                if want_strip && let Some(strip) = index.strip(&id, &path) {
-                    self.strips.insert(id.clone(), strip.into());
-                }
-                missing = self.missing_art(&id, &kind, has_audio);
             }
 
             if missing.poster {
@@ -194,7 +205,7 @@ impl Studio {
                 );
             }
         }
-        self.request_window_art();
+        self.request_window_art_with_cache(check_disk_cache);
     }
 
     /// Lets the media `ids` try their art again: their files could not be
@@ -267,6 +278,10 @@ impl Studio {
     /// strip - see `host::strip_window` - and lets go of the cells nothing
     /// shows once there are more than `WINDOWS_KEPT` of them.
     pub(super) fn request_window_art(&mut self) {
+        self.request_window_art_with_cache(true);
+    }
+
+    pub(super) fn request_window_art_with_cache(&mut self, check_disk_cache: bool) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -321,7 +336,8 @@ impl Studio {
         if self.windows.len() > WINDOWS_KEPT {
             self.windows.retain(|key, _| shown.contains(key));
         }
-        let cache_index = (!wanted.is_empty()).then(|| ArtCacheIndex::scan(&project_path));
+        let cache_index =
+            (check_disk_cache && !wanted.is_empty()).then(|| ArtCacheIndex::scan(&project_path));
         for want in wanted {
             let Want {
                 key,
