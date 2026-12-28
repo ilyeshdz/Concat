@@ -229,87 +229,218 @@ impl RelinkPane {
         }
     }
 
-    /// Relinks missing media by searching `folder` (recursively) for files
-    /// whose basename matches: each missing item looks for its own filename
-    /// inside it. Successful relinks go through the editor as
-    /// `UpdateMediaPath`, so undo covers the whole batch.
+    /// Relinks missing media by searching `folder` (recursively) on a
+    /// background worker using the shared cancellable loading overlay.
     fn relink_in(&mut self, studio: &mut Studio, folder: PathBuf) {
         let total = self.items.len();
         if total == 0 {
             self.open = false;
             return;
         }
-        let index = index_folder(&folder, true);
-        let commands = self.matches(&index, None);
-        let found = commands.len();
-        self.apply(studio, commands);
-        if found == 0 {
-            let shown = shorten(&folder.to_string_lossy());
-            studio.notify(&tf("relink.notInFolder", &[&shown]), false);
-        } else {
-            studio.notify(&tf("relink.found", &[&found, &total]), false);
+        if studio.is_busy() || studio.session.is_none() {
+            return;
+        }
+        let targets = self.items.clone();
+        let all_bin_files = files_to_look_for(studio.committed());
+        let shown = shorten(&folder.to_string_lossy());
+        let handle = studio.start_busy(
+            t("loading.relinkTitle"),
+            tf("loading.relinkSearchingFolder", &[&shown]),
+            t("loading.relinkNote"),
+            true,
+            true,
+        );
+        let handle_id = handle.id();
+        let cancel = handle.cancel_flag();
+        let shown_for_worker = shown.clone();
+        let spawned = std::thread::Builder::new()
+            .name("concat-relink".to_owned())
+            .spawn(move || {
+                let result = search_folder_for_missing(
+                    &folder,
+                    None,
+                    &targets,
+                    cancel.as_deref(),
+                    |found, total, dirs| {
+                        let progress = if found > 0 {
+                            found as f32 / total.max(1) as f32
+                        } else {
+                            -1.0
+                        };
+                        handle.update(
+                            t("loading.relinkSearching"),
+                            tf("loading.relinkMatchedFolders", &[&found, &total, &dirs]),
+                            progress,
+                        );
+                    },
+                );
+                log::debug!(
+                    "relink: scanned {} folders, matched {}/{}, cancelled={}",
+                    result.dirs_scanned,
+                    result.matched.len(),
+                    total,
+                    result.cancelled
+                );
+                let commands = commands_for_matches(&result.matched);
+                let remaining = remaining_after_matches(all_bin_files, &result.matched);
+                handle.finish(
+                    (
+                        commands,
+                        remaining,
+                        total,
+                        shown_for_worker,
+                        result.cancelled,
+                    ),
+                    |studio, _, _, (commands, remaining, total, shown, cancelled), matched| {
+                        if !matched || studio.session.is_none() {
+                            return;
+                        }
+                        let found = commands.len();
+                        let mut pane = std::mem::take(&mut studio.relink);
+                        pane.finish_relink(studio, commands, remaining);
+                        studio.relink = pane;
+                        if found > 0 && cancelled {
+                            studio.notify(
+                                &tf("loading.relinkCancelledFound", &[&found, &total]),
+                                false,
+                            );
+                        } else if found > 0 {
+                            studio.notify(&tf("relink.found", &[&found, &total]), false);
+                        } else if cancelled {
+                            studio.notify(&t("loading.relinkCancelled"), false);
+                        } else {
+                            studio.notify(&tf("relink.notInFolder", &[&shown]), false);
+                        }
+                    },
+                );
+            });
+        if let Err(error) = spawned {
+            studio.clear_busy_if(handle_id);
+            studio.notify(&format!("could not start folder search: {error}"), true);
         }
     }
 
-    /// One file picked by hand for `id`, whatever it is called now. Missing
-    /// files are usually missing together - a folder moved, a drive
-    /// renamed - so the folder it was found in is looked in, at its own
-    /// level, for the rest, as the folder search would.
+    /// One file picked by hand for `id`, whatever it is called now. When
+    /// other files are also missing, automatically searches the chosen
+    /// folder and up to 2 subfolder levels in the background.
     fn located(&mut self, studio: &mut Studio, id: &str, path: PathBuf) {
-        if !self.items.iter().any(|item| item.id == id) {
+        if !self.items.iter().any(|item| item.id == id) || studio.is_busy() {
+            return;
+        }
+        if studio.session.is_none() {
             return;
         }
         let total = self.items.len();
         let Some(media) = crate::doc_view::parse::<MediaId>(id) else {
             return;
         };
-        let mut commands = vec![Command::UpdateMediaPath {
-            media,
-            path: path.to_string_lossy().to_string(),
-        }];
-        if let Some(folder) = path.parent() {
-            commands.extend(self.matches(&index_folder(folder, false), Some(id)));
-        }
-        let found = commands.len();
-        self.apply(studio, commands);
-        if found > 1 {
-            studio.notify(&tf("relink.found", &[&found, &total]), false);
-        }
-    }
-
-    /// An `UpdateMediaPath` for every missing file but `skip` whose name
-    /// is in `index`.
-    fn matches(&self, index: &HashMap<String, PathBuf>, skip: Option<&str>) -> Vec<Command> {
-        self.items
+        let picked_path = path.to_string_lossy().to_string();
+        let others: Vec<MissingMedia> = self
+            .items
             .iter()
-            .filter(|item| Some(item.id.as_str()) != skip)
-            .filter_map(|item| {
-                let name = Path::new(&item.path).file_name()?.to_str()?;
-                let found = index.get(name)?;
-                Some(Command::UpdateMediaPath {
-                    media: crate::doc_view::parse(&item.id)?,
-                    path: found.to_string_lossy().to_string(),
-                })
-            })
-            .collect()
-    }
-
-    /// Applies relinks as one undo, then shows what is still missing: often
-    /// nothing, and the dialog closes. A dismissal only outlives its file
-    /// while that file is missing - one relinked here and lost again is
-    /// news.
-    fn apply(&mut self, studio: &mut Studio, commands: Vec<Command>) {
-        if studio.session.is_none() {
+            .filter(|item| item.id != id)
+            .cloned()
+            .collect();
+        let Some(folder) = path.parent().map(Path::to_path_buf) else {
+            studio.apply(Command::UpdateMediaPath {
+                media,
+                path: picked_path,
+            });
+            self.items.retain(|item| item.id != id);
+            self.put_off.remove(id);
+            self.open = !self.items.is_empty();
+            studio.forget_failed_art(&[id.to_owned()]);
+            studio.request_media_art();
+            studio.request_preview();
+            return;
+        };
+        if others.is_empty() {
+            studio.apply(Command::UpdateMediaPath {
+                media,
+                path: picked_path,
+            });
+            self.items.retain(|item| item.id != id);
+            self.put_off.remove(id);
+            self.open = !self.items.is_empty();
+            studio.forget_failed_art(&[id.to_owned()]);
+            studio.request_media_art();
+            studio.request_preview();
             return;
         }
+
+        let id_owned = id.to_owned();
+        let all_bin_files = files_to_look_for(studio.committed());
+        let handle = studio.start_busy(
+            t("loading.relinkTitle"),
+            t("loading.relinkNearby"),
+            t("loading.relinkNearbyNote"),
+            true,
+            true,
+        );
+        let handle_id = handle.id();
+        let cancel = handle.cancel_flag();
+        let spawned = std::thread::Builder::new()
+            .name("concat-relink".to_owned())
+            .spawn(move || {
+                let result = search_folder_for_missing(
+                    &folder,
+                    Some(2),
+                    &others,
+                    cancel.as_deref(),
+                    |found, other_total, dirs| {
+                        let done = found + 1;
+                        let all_total = other_total + 1;
+                        handle.update(
+                            t("loading.relinkNearby"),
+                            tf("loading.relinkMatchedFolders", &[&done, &all_total, &dirs]),
+                            done as f32 / all_total.max(1) as f32,
+                        );
+                    },
+                );
+                log::debug!(
+                    "relink: nearby scan checked {} folders, matched {}, cancelled={}",
+                    result.dirs_scanned,
+                    result.matched.len(),
+                    result.cancelled
+                );
+                let mut matched = Vec::with_capacity(result.matched.len() + 1);
+                matched.push((id_owned, path));
+                matched.extend(result.matched);
+                let commands = commands_for_matches(&matched);
+                let remaining = remaining_after_matches(all_bin_files, &matched);
+                handle.finish(
+                    (commands, remaining, total),
+                    |studio, _, _, (commands, remaining, total), active| {
+                        if !active || studio.session.is_none() {
+                            return;
+                        }
+                        let found = commands.len();
+                        let mut pane = std::mem::take(&mut studio.relink);
+                        pane.finish_relink(studio, commands, remaining);
+                        studio.relink = pane;
+                        if found > 1 {
+                            studio.notify(&tf("relink.found", &[&found, &total]), false);
+                        }
+                    },
+                );
+            });
+        if let Err(error) = spawned {
+            studio.clear_busy_if(handle_id);
+            studio.notify(&format!("could not start folder search: {error}"), true);
+        }
+    }
+
+    /// Applies relinks computed on a background worker as one undo batch,
+    /// then updates the dialog with `remaining` missing files.
+    fn finish_relink(
+        &mut self,
+        studio: &mut Studio,
+        commands: Vec<Command>,
+        remaining: Vec<MissingMedia>,
+    ) {
         if !commands.is_empty() {
             studio.apply(Command::Batch { commands });
         }
-        let remaining = missing_media(studio.committed());
-        // The rule of a return to the window: what is found is forgotten,
-        // and what was put off and is still missing stays off the list.
-        // The art the found files failed to make while they were missing
-        // is asked for again below.
         let found = self.recheck(remaining);
         studio.forget_failed_art(&found);
         studio.request_media_art();
@@ -357,29 +488,186 @@ impl RelinkPane {
     }
 }
 
-/// Every file under `folder` by name, the one nearest the top first when
-/// a name is there twice: the likeliest right copy. `deep` goes into the
-/// folders inside it; a folder found from one picked file is only looked
-/// at itself, since it may be the home folder.
-fn index_folder(folder: &Path, deep: bool) -> HashMap<String, PathBuf> {
-    let mut index: HashMap<String, PathBuf> = HashMap::new();
-    let mut queue = std::collections::VecDeque::from([folder.to_path_buf()]);
-    while let Some(dir) = queue.pop_front() {
+/// Result of scanning a folder tree for missing media files.
+pub(crate) struct RelinkSearchResult {
+    pub matched: Vec<(String, PathBuf)>,
+    pub dirs_scanned: usize,
+    pub cancelled: bool,
+}
+
+fn should_skip_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".git"
+                | ".Spotlight-V100"
+                | ".fseventsd"
+                | ".Trashes"
+                | ".TemporaryItems"
+                | "node_modules"
+        )
+    )
+}
+
+/// Searches `folder` breadth-first (shallowest matches first) for `targets`.
+/// Prefers exact filename matches and falls back to case-insensitive matches.
+/// Uses `entry.file_type()` so symlinks cannot cause infinite directory loops,
+/// skips noisy metadata directories, stops early once every target has an
+/// exact match, and checks `cancel` between directories.
+pub(crate) fn search_folder_for_missing(
+    folder: &Path,
+    max_depth: Option<usize>,
+    targets: &[MissingMedia],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> RelinkSearchResult {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    if targets.is_empty() {
+        return RelinkSearchResult {
+            matched: Vec::new(),
+            dirs_scanned: 0,
+            cancelled: false,
+        };
+    }
+
+    let mut exact_targets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut lower_targets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut target_count = 0usize;
+    for target in targets {
+        let Some(name) = Path::new(&target.path).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        target_count += 1;
+        exact_targets
+            .entry(name.to_owned())
+            .or_default()
+            .push(target.id.clone());
+        lower_targets
+            .entry(name.to_lowercase())
+            .or_default()
+            .push(target.id.clone());
+    }
+    if target_count == 0 {
+        return RelinkSearchResult {
+            matched: Vec::new(),
+            dirs_scanned: 0,
+            cancelled: false,
+        };
+    }
+
+    let mut exact_matches: HashMap<String, PathBuf> = HashMap::new();
+    let mut case_matches: HashMap<String, PathBuf> = HashMap::new();
+    let mut queue = std::collections::VecDeque::from([(folder.to_path_buf(), 0usize)]);
+    let mut dirs_scanned = 0usize;
+    let mut cancelled = false;
+    let mut last_report = Instant::now();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            cancelled = true;
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
+        dirs_scanned += 1;
         for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if path.is_dir() {
-                if deep {
-                    queue.push_back(path);
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if max_depth.is_none_or(|limit| depth < limit)
+                    && !should_skip_dir(&entry.file_name())
+                {
+                    queue.push_back((entry.path(), depth + 1));
                 }
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                index.entry(name.to_owned()).or_insert(path);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if let Some(ids) = exact_targets.get(name) {
+                for id in ids {
+                    exact_matches
+                        .entry(id.clone())
+                        .or_insert_with(|| path.clone());
+                }
+            }
+            let lower = name.to_lowercase();
+            if let Some(ids) = lower_targets.get(&lower) {
+                for id in ids {
+                    if !exact_matches.contains_key(id) {
+                        case_matches
+                            .entry(id.clone())
+                            .or_insert_with(|| path.clone());
+                    }
+                }
             }
         }
+        if exact_matches.len() >= target_count {
+            break;
+        }
+        if last_report.elapsed() >= Duration::from_millis(50) {
+            let matched_count = exact_matches.len()
+                + case_matches
+                    .keys()
+                    .filter(|id| !exact_matches.contains_key(*id))
+                    .count();
+            on_progress(matched_count, target_count, dirs_scanned);
+            last_report = Instant::now();
+        }
     }
-    index
+
+    let mut matched = Vec::with_capacity(exact_matches.len() + case_matches.len());
+    for (id, path) in exact_matches {
+        case_matches.remove(&id);
+        matched.push((id, path));
+    }
+    for (id, path) in case_matches {
+        matched.push((id, path));
+    }
+    on_progress(matched.len(), target_count, dirs_scanned);
+
+    RelinkSearchResult {
+        matched,
+        dirs_scanned,
+        cancelled,
+    }
+}
+
+fn commands_for_matches(matched: &[(String, PathBuf)]) -> Vec<Command> {
+    matched
+        .iter()
+        .filter_map(|(id, path)| {
+            Some(Command::UpdateMediaPath {
+                media: crate::doc_view::parse(id)?,
+                path: path.to_string_lossy().to_string(),
+            })
+        })
+        .collect()
+}
+
+fn remaining_after_matches(
+    mut all_bin_files: Vec<MissingMedia>,
+    matched: &[(String, PathBuf)],
+) -> Vec<MissingMedia> {
+    let updated: HashMap<&str, String> = matched
+        .iter()
+        .map(|(id, path)| (id.as_str(), path.to_string_lossy().to_string()))
+        .collect();
+    for file in &mut all_bin_files {
+        if let Some(new_path) = updated.get(file.id.as_str()) {
+            file.path.clone_from(new_path);
+        }
+    }
+    not_on_disk(all_bin_files)
 }
 
 /// A path as a row shows it: the home folder as ~.
@@ -608,5 +896,57 @@ mod tests {
             shoot.to_string_lossy()
         );
         assert_eq!(at(&["a.mov", "b.mov"]), "");
+    }
+
+    #[test]
+    fn search_folder_for_missing_finds_nested_prefers_exact_skips_git_and_honours_depth() {
+        let root = std::env::temp_dir().join(format!("concat-relink-bfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub").join("deeper");
+        let git = root.join(".git");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+
+        let exact_path = sub.join("Clip.mov");
+        let case_path = root.join("clip.mov");
+        let git_only = git.join("hidden.mov");
+        std::fs::write(&exact_path, b"e").unwrap();
+        std::fs::write(&case_path, b"c").unwrap();
+        std::fs::write(&git_only, b"g").unwrap();
+
+        let targets = vec![
+            MissingMedia {
+                id: "m1".to_owned(),
+                name: "Clip.mov".to_owned(),
+                path: "/old/Clip.mov".to_owned(),
+            },
+            MissingMedia {
+                id: "m2".to_owned(),
+                name: "hidden.mov".to_owned(),
+                path: "/old/hidden.mov".to_owned(),
+            },
+        ];
+
+        // Full walk prefers exact `Clip.mov` over shallow `clip.mov`, and skips `.git`.
+        let result = search_folder_for_missing(&root, None, &targets, None, |_, _, _| {});
+        assert!(!result.cancelled);
+        assert_eq!(result.matched.len(), 1);
+        assert_eq!(result.matched[0].0, "m1");
+        assert_eq!(result.matched[0].1, exact_path);
+
+        // Depth 0 sees only root (`clip.mov` via case-insensitive fallback).
+        let shallow = search_folder_for_missing(&root, Some(0), &targets, None, |_, _, _| {});
+        assert_eq!(shallow.matched.len(), 1);
+        assert_eq!(shallow.matched[0].0, "m1");
+        assert_eq!(shallow.matched[0].1, case_path);
+
+        // Pre-cancelled flag stops immediately with no dirs scanned.
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let cancelled = search_folder_for_missing(&root, None, &targets, Some(&flag), |_, _, _| {});
+        assert!(cancelled.cancelled);
+        assert_eq!(cancelled.dirs_scanned, 0);
+        assert!(cancelled.matched.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

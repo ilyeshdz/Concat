@@ -249,13 +249,84 @@ impl MediaBin {
                     return;
                 }
                 let into = self.here(studio.committed());
+                let show_loader =
+                    !studio.is_busy() && (paths.len() >= 4 || paths.iter().any(|p| p.is_dir()));
                 self.importing += 1;
-                spawn_in_project(
-                    move || probe_all(files_under(&paths)),
-                    move |studio, _, _, files| {
-                        studio.handle(Msg::Media(MediaMsg::Imported { into, files }));
-                    },
+                if !show_loader {
+                    spawn_in_project(
+                        move || probe_all(files_under(&paths)),
+                        move |studio, _, _, files| {
+                            studio.handle(Msg::Media(MediaMsg::Imported { into, files }));
+                        },
+                    );
+                    return;
+                }
+                let handle = studio.start_busy(
+                    t("loading.importingMediaTitle"),
+                    t("loading.scanningFolders"),
+                    t("loading.importingMediaNote"),
+                    true,
+                    true,
                 );
+                let handle_id = handle.id();
+                let cancel = handle.cancel_flag();
+                let spawned = std::thread::Builder::new()
+                    .name("concat-import".to_owned())
+                    .spawn(move || {
+                        let scan_handle = handle.clone();
+                        let discovered =
+                            files_under_with_progress(&paths, cancel.as_deref(), |count| {
+                                scan_handle.update(
+                                    t("loading.scanningFolders"),
+                                    tf("loading.filesFound", &[&count]),
+                                    -1.0,
+                                );
+                            });
+                        let cancelled_scan = handle.is_cancelled();
+                        let files = if cancelled_scan {
+                            Vec::new()
+                        } else {
+                            let total = discovered.len();
+                            if total > 0 {
+                                handle.update(
+                                    t("loading.importingFiles"),
+                                    tf("loading.filesProgress", &[&0, &total]),
+                                    0.0,
+                                );
+                            }
+                            let probe_handle = handle.clone();
+                            probe_all_with_progress(discovered, cancel.as_deref(), |done, total| {
+                                probe_handle.update(
+                                    t("loading.importingFiles"),
+                                    tf("loading.filesProgress", &[&done, &total]),
+                                    done as f32 / total.max(1) as f32,
+                                );
+                            })
+                        };
+                        let cancelled = handle.is_cancelled();
+                        handle.finish(
+                            (files, cancelled),
+                            move |studio, _, _, (files, cancelled), matched| {
+                                if !matched {
+                                    studio.media.importing =
+                                        studio.media.importing.saturating_sub(1);
+                                    return;
+                                }
+                                if cancelled && files.is_empty() {
+                                    studio.media.importing =
+                                        studio.media.importing.saturating_sub(1);
+                                    studio.notify(&t("loading.importCancelled"), false);
+                                    return;
+                                }
+                                studio.handle(Msg::Media(MediaMsg::Imported { into, files }));
+                            },
+                        );
+                    });
+                if let Err(error) = spawned {
+                    self.importing = self.importing.saturating_sub(1);
+                    studio.clear_busy_if(handle_id);
+                    studio.notify(&format!("could not start import: {error}"), true);
+                }
             }
             MediaMsg::Imported { into, files } => {
                 self.importing = self.importing.saturating_sub(1);
@@ -784,7 +855,30 @@ const DEEPEST: usize = 16;
 /// folders in it. Nothing hidden, and no link to a folder, which may lead
 /// back up.
 fn files_under(paths: &[PathBuf]) -> Vec<(Vec<String>, PathBuf)> {
-    fn walk(folder: &Path, under: &[String], found: &mut Vec<(Vec<String>, PathBuf)>) {
+    files_under_with_progress(paths, None, |_| {})
+}
+
+fn files_under_with_progress(
+    paths: &[PathBuf],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_found: impl FnMut(usize),
+) -> Vec<(Vec<String>, PathBuf)> {
+    use std::time::{Duration, Instant};
+
+    struct State<'a, F> {
+        found: Vec<(Vec<String>, PathBuf)>,
+        cancel: Option<&'a std::sync::atomic::AtomicBool>,
+        last_report: Instant,
+        on_found: F,
+    }
+
+    fn walk<F: FnMut(usize)>(folder: &Path, under: &[String], state: &mut State<'_, F>) {
+        if state
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(folder) else {
             log::warn!("import: a folder could not be read");
             return;
@@ -796,6 +890,12 @@ fn files_under(paths: &[PathBuf]) -> Vec<(Vec<String>, PathBuf)> {
         entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
         let mut folders = Vec::new();
         for entry in entries {
+            if state
+                .cancel
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return;
+            }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -803,26 +903,53 @@ fn files_under(paths: &[PathBuf]) -> Vec<(Vec<String>, PathBuf)> {
             if kind.is_dir() {
                 folders.push(path);
             } else if path.is_file() && is_media(&path) {
-                found.push((under.to_vec(), path));
+                state.found.push((under.to_vec(), path));
+                if state.last_report.elapsed() >= Duration::from_millis(50) {
+                    (state.on_found)(state.found.len());
+                    state.last_report = Instant::now();
+                }
             }
         }
         if under.len() < DEEPEST {
             for folder in folders {
+                if state
+                    .cancel
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    return;
+                }
                 let mut under = under.to_vec();
                 under.push(name_of(&folder));
-                walk(&folder, &under, found);
+                walk(&folder, &under, state);
             }
         }
     }
-    let mut found = Vec::new();
+
+    let mut state = State {
+        found: Vec::new(),
+        cancel,
+        last_report: Instant::now(),
+        on_found,
+    };
     for path in paths {
+        if state
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            break;
+        }
         if path.is_dir() {
-            walk(path, &[name_of(path)], &mut found);
+            walk(path, &[name_of(path)], &mut state);
         } else {
-            found.push((Vec::new(), path.clone()));
+            state.found.push((Vec::new(), path.clone()));
+            if state.last_report.elapsed() >= Duration::from_millis(50) {
+                (state.on_found)(state.found.len());
+                state.last_report = Instant::now();
+            }
         }
     }
-    found
+    (state.on_found)(state.found.len());
+    state.found
 }
 
 fn name_of(path: &Path) -> String {
@@ -843,19 +970,55 @@ fn is_media(path: &Path) -> bool {
 /// Reads what each file is, several at once: a probe is mostly waiting on
 /// the disk, and a folder can hold hundreds. In the order given.
 fn probe_all(files: Vec<(Vec<String>, PathBuf)>) -> Vec<Found> {
+    probe_all_with_progress(files, None, |_, _| {})
+}
+
+fn probe_all_with_progress(
+    files: Vec<(Vec<String>, PathBuf)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: impl Fn(usize, usize) + Send + Sync,
+) -> Vec<Found> {
+    use std::time::{Duration, Instant};
+
     const AT_ONCE: usize = 4;
+    let total = files.len();
+    if total == 0 {
+        return Vec::new();
+    }
     let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let last_report = Mutex::new(Instant::now());
     let probed: Vec<Mutex<Option<Result<MediaSummary, String>>>> =
         files.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
-        for _ in 0..AT_ONCE.min(files.len()) {
+        for _ in 0..AT_ONCE.min(total) {
             scope.spawn(|| {
                 while let Some((at, (_, path))) = {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    files.get(at).map(|file| (at, file))
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        None
+                    } else {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        files.get(at).map(|file| (at, file))
+                    }
                 } {
                     let answer = media::probe(&path.to_string_lossy());
                     *probed[at].lock().unwrap_or_else(|held| held.into_inner()) = Some(answer);
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let should_report = if finished == total {
+                        true
+                    } else if let Ok(mut last) = last_report.try_lock() {
+                        if last.elapsed() >= Duration::from_millis(50) {
+                            *last = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if should_report {
+                        on_progress(finished, total);
+                    }
                 }
             });
         }
